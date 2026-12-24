@@ -753,12 +753,9 @@ impl PrivateFile {
         Ok(cloned)
     }
 
-    /// Call this function to prepare this file for conflict reconciliation merge changes.
-    /// Advances this node to the revision given in `target_header`.
-    /// Generates another previous link, unless this node is already a merge node, then this
-    /// simply updates all previous links to use the correct steps back.
-    /// Merge nodes preferably just grow in size. This allows them to combine more nicely
-    /// without causing further conflicts.
+    /// Advances this node to the revision given in `target_header`, with a
+    /// previous link to the revision it was, `current_cid`. A node already
+    /// there is the merge node being made: it is left as it is.
     pub(crate) fn prepare_next_merge(
         self: &mut Arc<Self>,
         current_cid: Cid,
@@ -766,20 +763,11 @@ impl PrivateFile {
     ) -> Result<&mut Self> {
         let ratchet_diff = target_header.ratchet_diff_for_merge(&self.header)?;
 
-        if self.content.previous.len() > 1 {
-            // This is a merge node
-            let cloned = Arc::make_mut(self);
-            cloned.content.persisted_as = OnceCell::new();
-            cloned.header = target_header;
-            cloned.content.previous = std::mem::take(&mut cloned.content.previous)
-                .into_iter()
-                .map(|(ratchet_steps, link)| (ratchet_steps + ratchet_diff, link))
-                .collect();
-
-            return Ok(cloned);
+        if ratchet_diff == 0 {
+            // This is the merge node being made: it already links to the heads
+            // merged so far.
+            return Ok(Arc::make_mut(self));
         }
-
-        // It's not a merge node, we need to advance the revision
 
         let temporal_key = self.header.derive_temporal_key();
         let previous_link = (
@@ -899,24 +887,13 @@ impl PrivateFile {
 
         let our = self.prepare_next_merge(our_cid, target_header)?;
 
-        if our.content.previous.len() > 1 {
-            // This is a merge node. We'll just add its previous links.
-            our.content.previous.extend(
-                other
-                    .content
-                    .previous
-                    .iter()
-                    .cloned()
-                    .map(|(rev_back, link)| (rev_back + other_ratchet_diff, link)),
-            );
-        } else {
-            // The other node represents a write - we need to store a link to its CID
-            let temporal_key = &other.header.derive_temporal_key();
-            our.content.previous.insert((
-                other_ratchet_diff,
-                Encrypted::from_value(other_cid, temporal_key)?,
-            ));
-        }
+        // Link to the other node itself, even if it is a merge node: otherwise
+        // it would stay an unmerged head, and be merged again forever.
+        let temporal_key = &other.header.derive_temporal_key();
+        our.content.previous.insert((
+            other_ratchet_diff,
+            Encrypted::from_value(other_cid, temporal_key)?,
+        ));
 
         let our_hash = our.content.content.crdt_tiebreaker()?;
         let other_hash = other.content.content.crdt_tiebreaker()?;
