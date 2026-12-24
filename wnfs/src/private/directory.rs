@@ -1353,6 +1353,97 @@ impl PrivateDirectory {
         PrivateNode::Dir(Arc::clone(self))
     }
 
+    /// Makes this the merge node of itself and `other`, but for the entries.
+    fn start_merge(
+        self: &mut Arc<Self>,
+        target_header: PrivateNodeHeader,
+        our_cid: Cid,
+        other: &Arc<Self>,
+        other_cid: Cid,
+    ) -> Result<&mut Self> {
+        let other_ratchet_diff = target_header.ratchet_diff_for_merge(&other.header)?;
+
+        let our = self.prepare_next_merge(our_cid, target_header)?;
+
+        // Link to the other node itself, even if it is a merge node: otherwise
+        // it would stay an unmerged head, and be merged again forever.
+        let temporal_key = &other.header.derive_temporal_key();
+        our.content.previous.insert((
+            other_ratchet_diff,
+            Encrypted::from_value(other_cid, temporal_key)?,
+        ));
+
+        our.content
+            .metadata
+            .tie_break_with(&other.content.metadata)?;
+
+        Ok(our)
+    }
+
+    /// The part of [`PrivateNode::merge_latest`] for directories, once it is
+    /// known that neither comes from the other. What is in both is merged too
+    /// if it is the same node; otherwise one is kept, as in [`Self::merge`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn merge_latest(
+        self: &mut Arc<Self>,
+        target_header: PrivateNodeHeader,
+        our_cid: Cid,
+        our_forest: &impl PrivateForest,
+        other: &Arc<Self>,
+        other_cid: Cid,
+        other_forest: &impl PrivateForest,
+        merged_forest: &impl PrivateForest,
+        store: &impl BlockStore,
+    ) -> Result<()> {
+        let parent_name = Some(self.header.name.clone());
+        let our = self.start_merge(target_header, our_cid, other, other_cid)?;
+
+        for (name, other_link) in other.content.entries.iter() {
+            let our_link = match our.content.entries.entry(name.clone()) {
+                Entry::Vacant(vacant) => {
+                    vacant.insert(other_link.clone());
+                    continue;
+                }
+                Entry::Occupied(occupied) => occupied.into_mut(),
+            };
+
+            let ord = our_link
+                .crdt_tiebreaker()?
+                .cmp(&other_link.crdt_tiebreaker()?);
+            if ord == Ordering::Equal {
+                continue;
+            }
+
+            let our_node = our_link
+                .resolve_node(merged_forest, store, parent_name.clone())
+                .await?;
+            let other_node = other_link
+                .resolve_node(merged_forest, store, parent_name.clone())
+                .await?;
+
+            let kept = if our_node.is_dir() != other_node.is_dir() {
+                // a directory wins over a file
+                if our_node.is_dir() {
+                    continue;
+                }
+                other_link.clone()
+            } else if our_node.get_header().inumber == other_node.get_header().inumber {
+                PrivateLink::from(
+                    our_node
+                        .merge_latest(our_forest, other_node, other_forest, merged_forest, store)
+                        .await?,
+                )
+            } else if ord == Ordering::Greater {
+                other_link.clone()
+            } else {
+                continue;
+            };
+            *our_link = kept;
+        }
+
+        Ok(())
+    }
+
     /// Merges two directories that have been stored before together
     /// (their CIDs must be passed in).
     /// This only merges the directories shallowly. It doesn't recursively merge
@@ -1376,23 +1467,8 @@ impl PrivateDirectory {
             return Ok(());
         }
 
-        let other_ratchet_diff = target_header.ratchet_diff_for_merge(&other.header)?;
-
         let parent_name = Some(self.header.name.clone());
-
-        let our = self.prepare_next_merge(our_cid, target_header)?;
-
-        // Link to the other node itself, even if it is a merge node: otherwise
-        // it would stay an unmerged head, and be merged again forever.
-        let temporal_key = &other.header.derive_temporal_key();
-        our.content.previous.insert((
-            other_ratchet_diff,
-            Encrypted::from_value(other_cid, temporal_key)?,
-        ));
-
-        our.content
-            .metadata
-            .tie_break_with(&other.content.metadata)?;
+        let our = self.start_merge(target_header, our_cid, other, other_cid)?;
 
         for (name, other_link) in other.content.entries.iter() {
             match our.content.entries.entry(name.clone()) {
@@ -2460,6 +2536,84 @@ mod tests {
                 "second_client.txt".to_string()
             ]
         );
+
+        Ok(())
+    }
+
+    /// One client writes more than the other in the same subdirectory: nothing
+    /// is left out, and a version is not merged with one that comes from it.
+    #[async_std::test]
+    async fn test_merge_latest_merges_what_is_below() -> TestResult {
+        async fn write(
+            dir: &mut Arc<PrivateDirectory>,
+            name: &str,
+            forest: &mut Arc<HamtForest>,
+            store: &MemoryBlockStore,
+            rng: &mut ChaCha12Rng,
+        ) -> Result<()> {
+            let path = ["sub".into(), name.into()];
+            dir.write(&path, true, Utc::now(), b"x".to_vec(), forest, store, rng)
+                .await?;
+            dir.store(forest, store, rng).await?;
+            Ok(())
+        }
+
+        async fn names(
+            node: &PrivateNode,
+            forest: &Arc<HamtForest>,
+            store: &MemoryBlockStore,
+        ) -> Result<Vec<String>> {
+            let dir = node.as_dir()?;
+            let below = dir.lookup_node("sub", true, forest, store).await?;
+            let below = below.unwrap().as_dir()?;
+            Ok(below.get_entries().cloned().collect())
+        }
+
+        let rng = &mut ChaCha12Rng::from_entropy();
+        let store = &MemoryBlockStore::new();
+        // Which one a shallow merge keeps depends on hashes.
+        for _ in 0..4 {
+            let forest_a = &mut Arc::new(HamtForest::new_rsa_2048(rng));
+            let a = &mut PrivateDirectory::new_rc(&forest_a.empty_name(), Utc::now(), rng);
+            write(a, "both", forest_a, store, rng).await?;
+            let (b, forest_b) = (&mut Arc::clone(a), &mut Arc::clone(forest_a));
+            write(a, "a", forest_a, store, rng).await?;
+            for name in ["b1", "b2", "b3"] {
+                write(b, name, forest_b, store, rng).await?;
+            }
+
+            let merged_forest = &mut Arc::new(forest_a.merge(forest_b, store).await?);
+            let (node_a, node_b) = (a.as_node(), b.as_node());
+            let merged = node_a
+                .merge_latest(forest_a, &node_b, forest_b, merged_forest, store)
+                .await?;
+            merged.store(merged_forest, store, rng).await?;
+            assert_eq!(
+                names(&merged, merged_forest, store).await?,
+                ["a", "b1", "b2", "b3", "both"]
+            );
+
+            // Removed since: not merged with the version it comes from.
+            let later = &mut merged.as_dir()?;
+            let later_forest = &mut Arc::clone(merged_forest);
+            later
+                .rm(&["sub".into(), "both".into()], true, later_forest, store)
+                .await?;
+            later.store(later_forest, store, rng).await?;
+            let later = later.as_node();
+            for (one, one_forest, other, other_forest) in [
+                (&later, &*later_forest, &node_b, &*forest_b),
+                (&node_b, &*forest_b, &later, &*later_forest),
+            ] {
+                let result = one
+                    .merge_latest(one_forest, other, other_forest, later_forest, store)
+                    .await?;
+                assert_eq!(
+                    names(&result, later_forest, store).await?,
+                    ["a", "b1", "b2", "b3"]
+                );
+            }
+        }
 
         Ok(())
     }

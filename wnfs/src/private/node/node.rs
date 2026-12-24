@@ -7,7 +7,7 @@ use crate::{
     },
     traits::Id,
 };
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use async_once_cell::OnceCell;
 use async_recursion::async_recursion;
 use chrono::{DateTime, Utc};
@@ -461,6 +461,105 @@ impl PrivateNode {
                 Ok(PrivateNode::Dir(dir))
             }
         }
+    }
+
+    /// Merges two versions of one node, each the latest its own forest has, all
+    /// the way down.
+    ///
+    /// Unlike [`Self::search_latest_reconciled`], this reads nothing of the
+    /// history between them, so it neither gets slower as the history grows,
+    /// nor fails if a block of an older version is nowhere to be found. Whether
+    /// one version comes from the other is told by the forests: a forest that
+    /// has the other version is the one of a client that merged it already.
+    ///
+    /// That is only true if clients never merge a forest without merging the
+    /// nodes too, with this function: `search_latest_reconciled` leaves what is
+    /// below for later.
+    ///
+    /// Both nodes must have been stored. `merged_forest` is the two forests
+    /// merged. The result, if new, is not stored yet.
+    #[cfg_attr(not(target_arch = "wasm32"), async_recursion)]
+    #[cfg_attr(target_arch = "wasm32", async_recursion(?Send))]
+    pub async fn merge_latest(
+        &self,
+        our_forest: &impl PrivateForest,
+        other: &PrivateNode,
+        other_forest: &impl PrivateForest,
+        merged_forest: &impl PrivateForest,
+        store: &impl BlockStore,
+    ) -> Result<PrivateNode> {
+        if self.get_header().inumber != other.get_header().inumber {
+            bail!("Cannot merge two different nodes as versions of one");
+        }
+        let our_cid = self.stored_cid()?;
+        let other_cid = other.stored_cid()?;
+        if our_cid == other_cid {
+            return Ok(self.clone());
+        }
+
+        match (
+            self.is_in(other_forest, store).await?,
+            other.is_in(our_forest, store).await?,
+        ) {
+            (true, false) => return Ok(other.clone()),
+            (false, true) => return Ok(self.clone()),
+            _ => {}
+        }
+
+        // The first free revision after both.
+        let mut header = self.get_header().clone();
+        if other.get_header().ratchet_diff_for_merge(&header).is_ok() {
+            header.update_ratchet(other.get_header().ratchet.clone());
+        }
+        header.advance_ratchet();
+        while merged_forest
+            .has(&header.get_revision_name(), store)
+            .await?
+        {
+            header.advance_ratchet();
+        }
+
+        match (self, other) {
+            (Self::Dir(ours), Self::Dir(others)) => {
+                let mut merged = Arc::clone(ours);
+                merged
+                    .merge_latest(
+                        header,
+                        our_cid,
+                        our_forest,
+                        others,
+                        other_cid,
+                        other_forest,
+                        merged_forest,
+                        store,
+                    )
+                    .await?;
+                Ok(Self::Dir(merged))
+            }
+            (Self::File(ours), Self::File(others)) => {
+                let mut merged = Arc::clone(ours);
+                merged.merge(header, our_cid, others, other_cid)?;
+                Ok(Self::File(merged))
+            }
+            _ => bail!("Cannot merge a file and a directory as versions of one node"),
+        }
+    }
+
+    fn stored_cid(&self) -> Result<Cid> {
+        self.get_persisted_as()
+            .get()
+            .copied()
+            .ok_or_else(|| anyhow!("Cannot merge a node that was not stored"))
+    }
+
+    /// Whether `forest` has this very version of the node.
+    async fn is_in(&self, forest: &impl PrivateForest, store: &impl BlockStore) -> Result<bool> {
+        let label = self.get_header().derive_revision_ref(forest).label;
+        let cid = self.stored_cid()?;
+        Ok(forest
+            .get_encrypted_by_hash(&label, store)
+            .await?
+            .is_some_and(|cids| cids.contains(&cid)))
     }
 
     /// Seek ahead to the latest revision in this node's history.
