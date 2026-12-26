@@ -1,6 +1,6 @@
 use super::{
     PrivateDirectoryContentSerializable, PrivateFile, PrivateNode, PrivateNodeContentSerializable,
-    PrivateNodeHeader, PrivateRef, TemporalKey, encrypted::Encrypted,
+    PrivateNodeHeader, PrivateRef, TemporalKey, common::CommonVersions, encrypted::Encrypted,
     forest::traits::PrivateForest, link::PrivateLink,
 };
 use crate::{SearchResult, WNFS_VERSION, error::FsError, is_readable_wnfs_version, traits::Id};
@@ -1383,6 +1383,9 @@ impl PrivateDirectory {
     /// The part of [`PrivateNode::merge_latest`] for directories, once it is
     /// known that neither comes from the other. What is in both is merged too
     /// if it is the same node; otherwise one is kept, as in [`Self::merge`].
+    ///
+    /// What `common` has just as one of them does was not touched there: if
+    /// the other removed or replaced it, that is what is kept.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn merge_latest(
         self: &mut Arc<Self>,
@@ -1393,15 +1396,35 @@ impl PrivateDirectory {
         other_cid: Cid,
         other_forest: &impl PrivateForest,
         merged_forest: &impl PrivateForest,
+        common: &CommonVersions<'_>,
         store: &impl BlockStore,
     ) -> Result<()> {
         let parent_name = Some(self.header.name.clone());
         let our = self.start_merge(target_header, our_cid, other, other_cid)?;
 
+        let mut removed = Vec::new();
+        for (name, our_link) in our.content.entries.iter() {
+            if !other.content.entries.contains_key(name)
+                && common
+                    .have(name, our_link, our_forest, other_forest, store)
+                    .await
+            {
+                removed.push(name.clone());
+            }
+        }
+        for name in removed {
+            our.content.entries.remove(&name);
+        }
+
         for (name, other_link) in other.content.entries.iter() {
             let our_link = match our.content.entries.entry(name.clone()) {
                 Entry::Vacant(vacant) => {
-                    vacant.insert(other_link.clone());
+                    if !common
+                        .have(name, other_link, our_forest, other_forest, store)
+                        .await
+                    {
+                        vacant.insert(other_link.clone());
+                    }
                     continue;
                 }
                 Entry::Occupied(occupied) => occupied.into_mut(),
@@ -1421,18 +1444,37 @@ impl PrivateDirectory {
                 .resolve_node(merged_forest, store, parent_name.clone())
                 .await?;
 
-            let kept = if our_node.is_dir() != other_node.is_dir() {
+            let kept = if our_node.get_header().inumber == other_node.get_header().inumber {
+                let common = CommonVersions::below(common, name);
+                PrivateLink::from(
+                    our_node
+                        .merge_versions(
+                            our_forest,
+                            other_node,
+                            other_forest,
+                            merged_forest,
+                            &common,
+                            store,
+                        )
+                        .await?,
+                )
+            } else if common
+                .have(name, other_link, our_forest, other_forest, store)
+                .await
+            {
+                // Replaced by ours.
+                continue;
+            } else if common
+                .have(name, our_link, our_forest, other_forest, store)
+                .await
+            {
+                other_link.clone()
+            } else if our_node.is_dir() != other_node.is_dir() {
                 // a directory wins over a file
                 if our_node.is_dir() {
                     continue;
                 }
                 other_link.clone()
-            } else if our_node.get_header().inumber == other_node.get_header().inumber {
-                PrivateLink::from(
-                    our_node
-                        .merge_latest(our_forest, other_node, other_forest, merged_forest, store)
-                        .await?,
-                )
             } else if ord == Ordering::Greater {
                 other_link.clone()
             } else {
@@ -2585,7 +2627,7 @@ mod tests {
             let merged_forest = &mut Arc::new(forest_a.merge(forest_b, store).await?);
             let (node_a, node_b) = (a.as_node(), b.as_node());
             let merged = node_a
-                .merge_latest(forest_a, &node_b, forest_b, merged_forest, store)
+                .merge_latest(forest_a, &node_b, forest_b, merged_forest, None, store)
                 .await?;
             merged.store(merged_forest, store, rng).await?;
             assert_eq!(
@@ -2606,12 +2648,145 @@ mod tests {
                 (&node_b, &*forest_b, &later, &*later_forest),
             ] {
                 let result = one
-                    .merge_latest(one_forest, other, other_forest, later_forest, store)
+                    .merge_latest(one_forest, other, other_forest, later_forest, None, store)
                     .await?;
                 assert_eq!(
                     names(&result, later_forest, store).await?,
                     ["a", "b1", "b2", "b3"]
                 );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// What one client removes stays so while another one goes on writing in
+    /// the same directories, unless that one changed it.
+    #[async_std::test]
+    async fn test_merge_latest_keeps_what_was_removed_so() -> TestResult {
+        struct Client {
+            dir: Arc<PrivateDirectory>,
+            forest: Arc<HamtForest>,
+        }
+
+        impl Client {
+            async fn write(
+                &mut self,
+                path: &str,
+                text: &str,
+                store: &MemoryBlockStore,
+                rng: &mut ChaCha12Rng,
+            ) -> Result<()> {
+                let path: Vec<String> = path.split('/').map(String::from).collect();
+                let content = text.as_bytes().to_vec();
+                let forest = &mut self.forest;
+                self.dir
+                    .write(&path, true, Utc::now(), content, forest, store, rng)
+                    .await?;
+                self.dir.store(forest, store, rng).await?;
+                Ok(())
+            }
+
+            async fn remove(
+                &mut self,
+                path: &str,
+                store: &MemoryBlockStore,
+                rng: &mut ChaCha12Rng,
+            ) -> Result<()> {
+                let path: Vec<String> = path.split('/').map(String::from).collect();
+                self.dir.rm(&path, true, &self.forest, store).await?;
+                self.dir.store(&mut self.forest, store, rng).await?;
+                Ok(())
+            }
+
+            async fn merge(
+                &mut self,
+                other: &Client,
+                first: &PrivateNode,
+                store: &MemoryBlockStore,
+                rng: &mut ChaCha12Rng,
+            ) -> Result<()> {
+                let forest = &mut Arc::new(self.forest.merge(&other.forest, store).await?);
+                let merged = self
+                    .dir
+                    .as_node()
+                    .merge_latest(
+                        &self.forest,
+                        &other.dir.as_node(),
+                        &other.forest,
+                        forest,
+                        Some(first),
+                        store,
+                    )
+                    .await?;
+                merged.store(forest, store, rng).await?;
+                self.dir = merged.as_dir()?;
+                self.forest = Arc::clone(forest);
+                Ok(())
+            }
+
+            async fn text(&self, path: &str, store: &MemoryBlockStore) -> Result<Option<String>> {
+                let path: Vec<String> = path.split('/').map(String::from).collect();
+                if self
+                    .dir
+                    .get_node(&path, true, &self.forest, store)
+                    .await?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                let content = self.dir.read(&path, true, &self.forest, store).await?;
+                Ok(Some(String::from_utf8(content)?))
+            }
+        }
+
+        let rng = &mut ChaCha12Rng::from_entropy();
+        let store = &MemoryBlockStore::new();
+        // Which entry a conflict keeps depends on hashes.
+        for _ in 0..4 {
+            let mut forest = Arc::new(HamtForest::new_rsa_2048(rng));
+            let dir = PrivateDirectory::new_rc(&forest.empty_name(), Utc::now(), rng);
+            dir.store(&mut forest, store, rng).await?;
+            let first = dir.as_node();
+            let mut a = Client { dir, forest };
+            for name in ["gone", "changed", "replaced", "sub/gone", "sub/changed"] {
+                a.write(name, "old", store, rng).await?;
+            }
+            let mut b = Client {
+                dir: Arc::clone(&a.dir),
+                forest: Arc::clone(&a.forest),
+            };
+
+            for name in ["gone", "changed", "replaced", "sub/gone", "sub/changed"] {
+                a.remove(name, store, rng).await?;
+            }
+            a.write("replaced", "new", store, rng).await?;
+            for name in ["changed", "sub/changed", "added", "sub/added"] {
+                b.write(name, "b", store, rng).await?;
+            }
+
+            // Each merges the other's, then the merges of each other.
+            let before_a = Client {
+                dir: Arc::clone(&a.dir),
+                forest: Arc::clone(&a.forest),
+            };
+            a.merge(&b, &first, store, rng).await?;
+            b.merge(&before_a, &first, store, rng).await?;
+            a.merge(&b, &first, store, rng).await?;
+            b.merge(&a, &first, store, rng).await?;
+
+            for client in [&a, &b] {
+                for (name, text) in [
+                    ("gone", None),
+                    ("changed", Some("b")),
+                    ("replaced", Some("new")),
+                    ("added", Some("b")),
+                    ("sub/gone", None),
+                    ("sub/changed", Some("b")),
+                    ("sub/added", Some("b")),
+                ] {
+                    assert_eq!(client.text(name, store).await?.as_deref(), text, "{name}");
+                }
             }
         }
 

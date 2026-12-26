@@ -1,5 +1,6 @@
 //! Primitives for working with the private file system.
 
+mod common;
 mod directory;
 mod encrypted;
 mod file;

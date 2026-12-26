@@ -3,7 +3,8 @@ use crate::{
     error::FsError,
     private::{
         AccessKey, PrivateDirectory, PrivateFile, PrivateNodeContentSerializable, PrivateRef,
-        encrypted::Encrypted, forest::traits::PrivateForest, link::PrivateLink,
+        common::CommonVersions, encrypted::Encrypted, forest::traits::PrivateForest,
+        link::PrivateLink,
     },
     traits::Id,
 };
@@ -476,16 +477,49 @@ impl PrivateNode {
     /// nodes too, with this function: `search_latest_reconciled` leaves what is
     /// below for later.
     ///
+    /// The history is only looked at for an entry that one version has and the
+    /// other has not: the latest version both clients know tells whether it was
+    /// added or removed. What was removed stays so, unless the other client
+    /// changed it since. That needs `first`, the first version of this node,
+    /// as a ratchet cannot go back. Without it, or if that version cannot be
+    /// read, the entry is kept.
+    ///
     /// Both nodes must have been stored. `merged_forest` is the two forests
     /// merged. The result, if new, is not stored yet.
-    #[cfg_attr(not(target_arch = "wasm32"), async_recursion)]
-    #[cfg_attr(target_arch = "wasm32", async_recursion(?Send))]
     pub async fn merge_latest(
         &self,
         our_forest: &impl PrivateForest,
         other: &PrivateNode,
         other_forest: &impl PrivateForest,
         merged_forest: &impl PrivateForest,
+        first: Option<&PrivateNode>,
+        store: &impl BlockStore,
+    ) -> Result<PrivateNode> {
+        let common = match first {
+            Some(first) => CommonVersions::top(first, self, other),
+            None => CommonVersions::unknown(),
+        };
+        self.merge_versions(
+            our_forest,
+            other,
+            other_forest,
+            merged_forest,
+            &common,
+            store,
+        )
+        .await
+    }
+
+    /// [`Self::merge_latest`], for one node of the tree.
+    #[cfg_attr(not(target_arch = "wasm32"), async_recursion)]
+    #[cfg_attr(target_arch = "wasm32", async_recursion(?Send))]
+    pub(crate) async fn merge_versions(
+        &self,
+        our_forest: &impl PrivateForest,
+        other: &PrivateNode,
+        other_forest: &impl PrivateForest,
+        merged_forest: &impl PrivateForest,
+        common: &CommonVersions<'_>,
         store: &impl BlockStore,
     ) -> Result<PrivateNode> {
         if self.get_header().inumber != other.get_header().inumber {
@@ -531,6 +565,7 @@ impl PrivateNode {
                         other_cid,
                         other_forest,
                         merged_forest,
+                        common,
                         store,
                     )
                     .await?;
