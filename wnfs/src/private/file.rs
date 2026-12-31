@@ -1,5 +1,5 @@
 use super::{
-    AUTHENTICATION_TAG_SIZE, BLOCK_SEGMENT_DSI, HIDING_SEGMENT_DSI, NONCE_SIZE,
+    AUTHENTICATION_TAG_SIZE, BLOCK_SEGMENT_DSI, CONFLICT_COPY_DSI, HIDING_SEGMENT_DSI, NONCE_SIZE,
     PrivateFileContentSerializable, PrivateNode, PrivateNodeContentSerializable, PrivateNodeHeader,
     PrivateRef, SnapshotKey, TemporalKey, encrypted::Encrypted, forest::traits::PrivateForest,
 };
@@ -15,7 +15,8 @@ use ipld_core::{
     ipld::Ipld,
     serde::{from_ipld, to_ipld},
 };
-use rand_core::CryptoRngCore;
+use rand_chacha::ChaCha12Rng;
+use rand_core::{CryptoRngCore, SeedableRng};
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::BTreeSet, iter};
 use wnfs_common::{
@@ -868,6 +869,131 @@ impl PrivateFile {
         PrivateNode::File(Arc::clone(self))
     }
 
+    /// Makes this the merge node of itself and `other`, but for the contents and
+    /// metadata.
+    fn start_merge(
+        self: &mut Arc<Self>,
+        target_header: PrivateNodeHeader,
+        our_cid: Cid,
+        other: &Arc<Self>,
+        other_cid: Cid,
+    ) -> Result<&mut Self> {
+        let other_ratchet_diff = target_header.ratchet_diff_for_merge(&other.header)?;
+
+        let our = self.prepare_next_merge(our_cid, target_header)?;
+
+        // Link to the other node itself, even if it is a merge node: otherwise
+        // it would stay an unmerged head, and be merged again forever.
+        let temporal_key = &other.header.derive_temporal_key();
+        our.content.previous.insert((
+            other_ratchet_diff,
+            Encrypted::from_value(other_cid, temporal_key)?,
+        ));
+
+        Ok(our)
+    }
+
+    /// The part of [`PrivateNode::merge_latest`] for files, once it is known
+    /// that neither comes from the other. `known` are the versions both had:
+    /// if only one changed the contents since, its own are kept. If both did,
+    /// one is, the same for both clients; the other version is returned.
+    pub(crate) fn merge_latest(
+        self: &mut Arc<Self>,
+        target_header: PrivateNodeHeader,
+        our_cid: Cid,
+        other: &Arc<Self>,
+        other_cid: Cid,
+        known: &[Arc<Self>],
+    ) -> Result<Option<Arc<Self>>> {
+        let before = Arc::clone(self);
+        let our = self.start_merge(target_header, our_cid, other, other_cid)?;
+
+        let (our_id, other_id) = (before.content_id()?, other.content_id()?);
+        if our_id == other_id {
+            our.content
+                .metadata
+                .tie_break_with(&other.content.metadata)?;
+            return Ok(None);
+        }
+
+        let mut known_ids = BTreeSet::new();
+        for file in known {
+            known_ids.insert(file.content_id()?);
+        }
+        let (take_other, left_out) =
+            match (known_ids.contains(&our_id), known_ids.contains(&other_id)) {
+                (true, false) => (true, None),
+                (false, true) => (false, None),
+                _ if our_id > other_id => (true, Some(before)),
+                _ => (false, Some(Arc::clone(other))),
+            };
+        if take_other {
+            our.content.content.clone_from(&other.content.content);
+            our.content.metadata.clone_from(&other.content.metadata);
+        }
+
+        Ok(left_out)
+    }
+
+    /// Another file with the contents of this one, for the same directory. The
+    /// same whoever makes it from this version.
+    pub(crate) fn another(&self, cid: &Cid, parent_name: &Name) -> Self {
+        let temporal_key = self.header.derive_temporal_key();
+        let seed = [temporal_key.as_bytes().as_slice(), &cid.to_bytes()].concat();
+        let rng = &mut ChaCha12Rng::from_seed(blake3::derive_key(CONFLICT_COPY_DSI, &seed));
+        Self {
+            header: PrivateNodeHeader::new(parent_name, rng),
+            content: PrivateFileContent {
+                persisted_as: OnceCell::new(),
+                previous: BTreeSet::new(),
+                metadata: self.content.metadata.clone(),
+                content: self.content.content.clone(),
+            },
+        }
+    }
+
+    /// Identifies the contents: the same for the copies of a file, and for its
+    /// versions until it is written again. Files written apart always differ.
+    pub(crate) fn content_id(&self) -> Result<[u8; 32]> {
+        self.content.content.crdt_tiebreaker()
+    }
+
+    /// Whether the file is empty.
+    pub fn is_empty(&self) -> bool {
+        match &self.content.content {
+            FileContent::Inline { data } => data.is_empty(),
+            FileContent::External(content) => content.block_count == 0,
+        }
+    }
+
+    /// The blocks the contents are in, in order, without reading them. None if
+    /// they are in the file's node.
+    pub async fn content_blocks(
+        &self,
+        forest: &impl PrivateForest,
+        store: &impl BlockStore,
+    ) -> Result<Vec<Cid>> {
+        let FileContent::External(content) = &self.content.content else {
+            return Ok(Vec::new());
+        };
+        let base_name = Name::new(content.base_name.clone(), []);
+        let names = PrivateForestContent::generate_shard_labels(
+            &content.key,
+            0,
+            content.block_count,
+            &base_name,
+        );
+        let mut blocks = Vec::new();
+        for name in names {
+            let cids = forest
+                .get_encrypted(&name, store)
+                .await?
+                .ok_or(FsError::FileShardNotFound)?;
+            blocks.extend(cids);
+        }
+        Ok(blocks)
+    }
+
     /// Merges two private files together.
     /// The files must have been stored before (that's the CIDs that
     /// are passed in).
@@ -883,17 +1009,7 @@ impl PrivateFile {
             return Ok(());
         }
 
-        let other_ratchet_diff = target_header.ratchet_diff_for_merge(&other.header)?;
-
-        let our = self.prepare_next_merge(our_cid, target_header)?;
-
-        // Link to the other node itself, even if it is a merge node: otherwise
-        // it would stay an unmerged head, and be merged again forever.
-        let temporal_key = &other.header.derive_temporal_key();
-        our.content.previous.insert((
-            other_ratchet_diff,
-            Encrypted::from_value(other_cid, temporal_key)?,
-        ));
+        let our = self.start_merge(target_header, our_cid, other, other_cid)?;
 
         let our_hash = our.content.content.crdt_tiebreaker()?;
         let other_hash = other.content.content.crdt_tiebreaker()?;

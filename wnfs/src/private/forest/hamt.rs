@@ -5,7 +5,7 @@ use quick_cache::sync::Cache;
 use rand_core::CryptoRngCore;
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use wnfs_common::{
     BlockStore, Cid, HashOutput, Link, Storable, impl_storable_from_serde,
     utils::{Arc, CondSend},
@@ -120,6 +120,23 @@ impl HamtForest {
     /// setup.
     pub fn new_trusted_rc(rng: &mut impl CryptoRngCore) -> Arc<Self> {
         Arc::new(Self::new_trusted(rng))
+    }
+
+    /// Adds to `blocks` the blocks the forest is made of, but for the top one.
+    pub(crate) async fn add_node_blocks(
+        &self,
+        blocks: &mut HashSet<Cid>,
+        store: &impl BlockStore,
+    ) -> Result<()> {
+        self.hamt.root.add_blocks_below(blocks, store).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hamt_values(&self, store: &impl BlockStore) -> Result<Vec<BTreeSet<Cid>>> {
+        self.hamt
+            .root
+            .flat_map(&|pair| Ok(pair.value.0.clone()), store)
+            .await
     }
 
     /// Gets the difference in changes between two forests.

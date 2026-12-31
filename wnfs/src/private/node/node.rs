@@ -3,7 +3,9 @@ use crate::{
     error::FsError,
     private::{
         AccessKey, PrivateDirectory, PrivateFile, PrivateNodeContentSerializable, PrivateRef,
-        common::CommonVersions, encrypted::Encrypted, forest::traits::PrivateForest,
+        common::{CommonVersions, ConflictName},
+        encrypted::Encrypted,
+        forest::traits::PrivateForest,
         link::PrivateLink,
     },
     traits::Id,
@@ -484,8 +486,13 @@ impl PrivateNode {
     /// as a ratchet cannot go back. Without it, or if that version cannot be
     /// read, the entry is kept.
     ///
+    /// Two clients may have given one file different contents, or one name to
+    /// different things. One is kept in place, the same for both; with
+    /// `conflicts`, the other stays beside it, under the name that gives.
+    ///
     /// Both nodes must have been stored. `merged_forest` is the two forests
     /// merged. The result, if new, is not stored yet.
+    #[allow(clippy::too_many_arguments)]
     pub async fn merge_latest(
         &self,
         our_forest: &impl PrivateForest,
@@ -493,24 +500,32 @@ impl PrivateNode {
         other_forest: &impl PrivateForest,
         merged_forest: &impl PrivateForest,
         first: Option<&PrivateNode>,
+        conflicts: Option<&ConflictName>,
         store: &impl BlockStore,
     ) -> Result<PrivateNode> {
         let common = match first {
             Some(first) => CommonVersions::top(first, self, other),
             None => CommonVersions::unknown(),
         };
-        self.merge_versions(
-            our_forest,
-            other,
-            other_forest,
-            merged_forest,
-            &common,
-            store,
-        )
-        .await
+        let (merged, _) = self
+            .merge_versions(
+                our_forest,
+                other,
+                other_forest,
+                merged_forest,
+                &common,
+                conflicts,
+                &[],
+                store,
+            )
+            .await?;
+        Ok(merged)
     }
 
-    /// [`Self::merge_latest`], for one node of the tree.
+    /// [`Self::merge_latest`], for one node of the tree, at `path`. Of a file
+    /// that both changed, also returns the version whose contents were left
+    /// out.
+    #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(target_arch = "wasm32"), async_recursion)]
     #[cfg_attr(target_arch = "wasm32", async_recursion(?Send))]
     pub(crate) async fn merge_versions(
@@ -520,23 +535,25 @@ impl PrivateNode {
         other_forest: &impl PrivateForest,
         merged_forest: &impl PrivateForest,
         common: &CommonVersions<'_>,
+        conflicts: Option<&ConflictName>,
+        path: &[String],
         store: &impl BlockStore,
-    ) -> Result<PrivateNode> {
+    ) -> Result<(PrivateNode, Option<Arc<PrivateFile>>)> {
         if self.get_header().inumber != other.get_header().inumber {
             bail!("Cannot merge two different nodes as versions of one");
         }
         let our_cid = self.stored_cid()?;
         let other_cid = other.stored_cid()?;
         if our_cid == other_cid {
-            return Ok(self.clone());
+            return Ok((self.clone(), None));
         }
 
         match (
             self.is_in(other_forest, store).await?,
             other.is_in(our_forest, store).await?,
         ) {
-            (true, false) => return Ok(other.clone()),
-            (false, true) => return Ok(self.clone()),
+            (true, false) => return Ok((other.clone(), None)),
+            (false, true) => return Ok((self.clone(), None)),
             _ => {}
         }
 
@@ -566,35 +583,28 @@ impl PrivateNode {
                         other_forest,
                         merged_forest,
                         common,
+                        conflicts,
+                        path,
                         store,
                     )
                     .await?;
-                Ok(Self::Dir(merged))
+                Ok((Self::Dir(merged), None))
             }
             (Self::File(ours), Self::File(others)) => {
                 let mut merged = Arc::clone(ours);
-                merged.merge(header, our_cid, others, other_cid)?;
-                Ok(Self::File(merged))
+                let known = common.files(our_forest, other_forest, store).await;
+                let left_out = merged.merge_latest(header, our_cid, others, other_cid, &known)?;
+                Ok((Self::File(merged), left_out))
             }
             _ => bail!("Cannot merge a file and a directory as versions of one node"),
         }
     }
 
-    fn stored_cid(&self) -> Result<Cid> {
+    pub(crate) fn stored_cid(&self) -> Result<Cid> {
         self.get_persisted_as()
             .get()
             .copied()
             .ok_or_else(|| anyhow!("Cannot merge a node that was not stored"))
-    }
-
-    /// Whether `forest` has this very version of the node.
-    async fn is_in(&self, forest: &impl PrivateForest, store: &impl BlockStore) -> Result<bool> {
-        let label = self.get_header().derive_revision_ref(forest).label;
-        let cid = self.stored_cid()?;
-        Ok(forest
-            .get_encrypted_by_hash(&label, store)
-            .await?
-            .is_some_and(|cids| cids.contains(&cid)))
     }
 
     /// Seek ahead to the latest revision in this node's history.

@@ -14,7 +14,7 @@ use log::debug;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_byte_array::ByteArray;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::{self, Debug, Formatter},
     hash::Hash,
     marker::PhantomData,
@@ -628,6 +628,33 @@ where
         }
 
         Ok(items)
+    }
+
+    /// Adds to `blocks` the CIDs of the blocks below this node that nodes are
+    /// kept in. What is below a node already there is not gone through again.
+    #[cfg_attr(not(target_arch = "wasm32"), async_recursion)]
+    #[cfg_attr(target_arch = "wasm32", async_recursion(?Send))]
+    pub async fn add_blocks_below(
+        &self,
+        blocks: &mut HashSet<Cid>,
+        store: &impl BlockStore,
+    ) -> Result<()>
+    where
+        K: Storable + AsRef<[u8]>,
+        V: Storable,
+        K::Serializable: Serialize + DeserializeOwned,
+        V::Serializable: Serialize + DeserializeOwned,
+    {
+        for pointer in self.pointers.iter() {
+            if let Pointer::Link(link) = pointer {
+                if blocks.insert(link.resolve_cid(store).await?) {
+                    let child = link.resolve_value(store).await?;
+                    child.add_blocks_below(blocks, store).await?;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Given a hashprefix representing the path to a node in the trie. This function will

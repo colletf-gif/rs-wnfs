@@ -41,6 +41,9 @@ pub(crate) const HIDING_SEGMENT_DSI: &str = "wnfs/1.0/hiding segment derivation 
 /// used for salting the hashing function when generating
 /// the segments for each file's external content blocks.
 pub(crate) const BLOCK_SEGMENT_DSI: &str = "wnfs/1.0/segment derivation for file block";
+/// The domain separation info for making another file out of a version of one,
+/// when two clients changed it (see `PrivateFile::another`).
+pub(crate) const CONFLICT_COPY_DSI: &str = "wnfs/1.0/copy of a file version in conflict";
 /// The temporal key derivation domain seperation info
 /// used for salting the hashing function when deriving
 /// symmetric keys from ratchets.

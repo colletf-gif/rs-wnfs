@@ -1,5 +1,6 @@
 use super::{
-    PrivateDirectory, PrivateNode, TemporalKey, forest::traits::PrivateForest, link::PrivateLink,
+    PrivateDirectory, PrivateFile, PrivateNode, TemporalKey, forest::traits::PrivateForest,
+    link::PrivateLink,
 };
 use crate::error::FsError;
 use anyhow::Result;
@@ -9,6 +10,14 @@ use wnfs_common::{BlockStore, Cid, utils::Arc};
 
 /// How far back the history of a node may be looked through.
 const MAX_REVISIONS: usize = 10_000_000;
+
+/// Names what a merge keeps beside something else of the same name, given the
+/// path of that (from the node merged) and a number, from 1 on: the next is
+/// tried if the name is taken. `None` if nothing is to be kept there.
+///
+/// It must always give the same: clients that merge the same versions, each on
+/// its own, are to come to the same result.
+pub type ConflictName = dyn Fn(&[String], u32) -> Option<String> + Send + Sync;
 
 /// The latest versions of a directory that two clients both know, read only
 /// once they are needed.
@@ -79,6 +88,32 @@ impl<'a> CommonVersions<'a> {
             .iter()
             .filter_map(|dir| dir.content.entries.get(name))
             .any(|known| known.get_content_cid() == Some(cid))
+    }
+
+    /// The versions of the file both knew, for the entry this was made for with
+    /// [`Self::below`]. Those that cannot be read are left out.
+    pub(crate) async fn files(
+        &self,
+        our_forest: &impl PrivateForest,
+        other_forest: &impl PrivateForest,
+        store: &impl BlockStore,
+    ) -> Vec<Arc<PrivateFile>> {
+        let Of::Below { parent, name } = &self.of else {
+            return Vec::new();
+        };
+        let mut files = Vec::new();
+        for dir in parent.get(our_forest, other_forest, store).await {
+            let Some(link) = dir.content.entries.get(*name) else {
+                continue;
+            };
+            let parent_name = Some(dir.header.name.clone());
+            if let Ok(PrivateNode::File(file)) =
+                link.resolve_node(our_forest, store, parent_name).await
+            {
+                files.push(Arc::clone(file));
+            }
+        }
+        files
     }
 
     /// The versions that can be read. A version that cannot (its blocks are
