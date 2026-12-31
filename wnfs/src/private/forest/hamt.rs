@@ -11,7 +11,7 @@ use wnfs_common::{
     utils::{Arc, CondSend},
 };
 use wnfs_hamt::{
-    Hamt, Hasher, KeyValueChange, Node, Pair, constants::HAMT_VERSION, merge,
+    Hamt, Hasher, KeyValueChange, Node, Pair, constants::HAMT_VERSION, diff, merge,
     serializable::NodeSerializable,
 };
 use wnfs_nameaccumulator::{AccumulatorSetup, ElementsProof, Name, NameAccumulator};
@@ -231,17 +231,75 @@ impl HamtForest {
         )
         .await?;
 
-        // TODO(matheus23) Should we find some way to sensibly merge caches?
-        let name_cache = self.name_cache.clone();
+        Ok(self.with_root(merged_root))
+    }
 
-        Ok(Self {
+    /// Merges `other` into this forest, which is what [`Self::without_unused`]
+    /// left of `before`, and what was added since. What was removed then does
+    /// not come back, if `other` still has it.
+    pub async fn merge_cleaned(
+        &self,
+        before: &Self,
+        other: &Self,
+        store: &impl BlockStore,
+    ) -> Result<Self> {
+        if self.accumulator != other.accumulator {
+            return Err(FsError::IncompatibleAccumulatorSetups.into());
+        }
+
+        let changes = diff(
+            Link::from(Arc::clone(&self.hamt.root)),
+            Link::from(Arc::clone(&other.hamt.root)),
+            store,
+        )
+        .await?;
+        let mut root = Arc::clone(&self.hamt.root);
+        for change in changes {
+            let of = async |forest: &Self| -> Result<BTreeSet<Cid>> {
+                let ciphers = forest.hamt.root.get(&change.key, store).await?;
+                Ok(ciphers.map(|ciphers| ciphers.0.clone()).unwrap_or_default())
+            };
+            let (ours, before, theirs) = (of(self).await?, of(before).await?, of(other).await?);
+            let mut merged = ours.clone();
+            merged.extend(theirs.difference(&before));
+            if merged != ours {
+                root.set(change.key, Ciphertexts(merged), store).await?;
+            }
+        }
+
+        Ok(self.with_root(root))
+    }
+
+    /// This forest without the entries that lead to none of the blocks in
+    /// `used`, and how many there were.
+    pub async fn without_unused(
+        &self,
+        used: &HashSet<Cid>,
+        store: &impl BlockStore,
+    ) -> Result<(Self, usize)> {
+        let unused = |pair: &Pair<NameAccumulator, Ciphertexts>| {
+            let is_used = pair.value.0.iter().any(|cid| used.contains(cid));
+            Ok((!is_used).then(|| pair.key.clone()))
+        };
+        let mut root = Arc::clone(&self.hamt.root);
+        let mut count = 0;
+        for name in root.flat_map(&unused, store).await?.into_iter().flatten() {
+            root.remove(&name, store).await?;
+            count += 1;
+        }
+        Ok((self.with_root(root), count))
+    }
+
+    fn with_root(&self, root: Arc<Node<NameAccumulator, Ciphertexts, blake3::Hasher>>) -> Self {
+        Self {
             hamt: Hamt {
                 version: self.hamt.version.clone(),
-                root: merged_root,
+                root,
             },
             accumulator: self.accumulator.clone(),
-            name_cache,
-        })
+            // TODO(matheus23) Should we find some way to sensibly merge caches?
+            name_cache: self.name_cache.clone(),
+        }
     }
 }
 
@@ -443,6 +501,7 @@ mod tests {
     use super::*;
     use crate::private::{PrivateDirectory, PrivateNode};
     use chrono::Utc;
+    use multihash::Multihash;
     use rand_chacha::ChaCha12Rng;
     use rand_core::SeedableRng;
     use wnfs_common::MemoryBlockStore;
@@ -483,6 +542,62 @@ mod tests {
             .unwrap();
 
         assert_eq!(retrieved, private_node);
+    }
+
+    #[async_std::test]
+    async fn removed_entries_do_not_come_back() {
+        let rng = &mut ChaCha12Rng::seed_from_u64(0);
+        let store = &MemoryBlockStore::new();
+        let mut before = HamtForest::new_rsa_2048(rng);
+        let base = before.empty_name();
+        let names: Vec<Name> = (0..40)
+            .map(|_| base.with_segments_added([NameSegment::new(rng)]))
+            .collect();
+        let cid = |n: u8| {
+            Cid::new_v1(
+                wnfs_common::CODEC_RAW,
+                Multihash::wrap(0x1e, &[n; 32]).unwrap(),
+            )
+        };
+        for (n, name) in names[..38].iter().enumerate() {
+            before
+                .put_encrypted(name, [cid(n as u8)], store)
+                .await
+                .unwrap();
+        }
+        // What only one side added since, and what it wrote again under a name
+        // that was removed on the other.
+        let mut other = before.clone();
+        other
+            .put_encrypted(&names[38], [cid(38)], store)
+            .await
+            .unwrap();
+        other
+            .put_encrypted(&names[20], [cid(120)], store)
+            .await
+            .unwrap();
+
+        let used: HashSet<Cid> = (0..10).map(cid).collect();
+        let (mut cleaned, count) = before.without_unused(&used, store).await.unwrap();
+        assert_eq!(count, 28);
+        cleaned
+            .put_encrypted(&names[39], [cid(39)], store)
+            .await
+            .unwrap();
+
+        let merged = cleaned.merge_cleaned(&before, &other, store).await.unwrap();
+        for (n, name) in names.iter().enumerate() {
+            let expected = match n {
+                0..10 | 38 | 39 => Some(BTreeSet::from([cid(n as u8)])),
+                20 => Some(BTreeSet::from([cid(120)])),
+                _ => None,
+            };
+            let found = merged.get_encrypted(name, store).await.unwrap();
+            assert_eq!(found, expected.as_ref(), "entry {n}");
+        }
+        // Stored the same way, whatever was removed.
+        let again = merged.merge_cleaned(&before, &other, store).await.unwrap();
+        assert_eq!(again.hamt.root, merged.hamt.root);
     }
 
     #[async_std::test]
