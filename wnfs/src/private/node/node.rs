@@ -126,18 +126,19 @@ impl PrivateNode {
             }
             Self::Dir(dir_rc) => {
                 let dir = Arc::make_mut(dir_rc);
+                let name_before = dir.header.name.clone();
+                // First: the names of the entries derive from its new one.
+                dir.prepare_key_rotation(parent_name, rng);
 
                 for private_link in &mut dir.content.entries.values_mut() {
                     let mut node = private_link
-                        .resolve_node(forest, store, Some(dir.header.name.clone()))
+                        .resolve_node(forest, store, Some(name_before.clone()))
                         .await?
                         .clone();
                     node.update_ancestry(&dir.header.name, forest, store, rng)
                         .await?;
                     *private_link = PrivateLink::from(node);
                 }
-
-                dir.prepare_key_rotation(parent_name, rng);
             }
         }
         Ok(())

@@ -2180,6 +2180,43 @@ mod tests {
         assert!(!cats_name_segments.contains(&pictures_dir_inumber));
     }
 
+    #[test(async_std::test)]
+    async fn what_is_in_a_moved_directory_can_be_loaded_again() -> TestResult {
+        let rng = &mut ChaCha12Rng::from_entropy();
+        let store = &MemoryBlockStore::default();
+        let forest = &mut HamtForest::new_rsa_2048_rc(rng);
+        let root_dir = &mut PrivateDirectory::new_rc(&forest.empty_name(), Utc::now(), rng);
+        let path = |path: &str| path.split('/').map(String::from).collect::<Vec<_>>();
+
+        root_dir
+            .write(&path("a/b/c.txt"), true, Utc::now(), b"deep".to_vec(), forest, store, rng)
+            .await?;
+        root_dir
+            .mkdir(&path("d"), true, Utc::now(), forest, store, rng)
+            .await?;
+        root_dir.as_node().store(forest, store, rng).await?;
+        // The second time, without storing in between.
+        for (moves, at) in [
+            (&[("a", "z")][..], "z/b/c.txt"),
+            (&[("z/b", "y"), ("y", "d/x")], "d/x/c.txt"),
+        ] {
+            for (from, to) in moves {
+                root_dir
+                    .basic_mv(&path(from), &path(to), true, Utc::now(), forest, store, rng)
+                    .await?;
+            }
+            let access_key = root_dir.as_node().store(forest, store, rng).await?;
+            let loaded = PrivateNode::load(&access_key, forest, store, Some(forest.empty_name()))
+                .await?
+                .as_dir()?;
+            for dir in [&*root_dir, &loaded] {
+                assert_eq!(dir.read(&path(at), true, forest, store).await?, b"deep");
+            }
+        }
+
+        Ok(())
+    }
+
     #[async_std::test]
     async fn mv_can_move_sub_directory_to_another_valid_location_with_updated_ancestry() {
         let rng = &mut ChaCha12Rng::from_entropy();
