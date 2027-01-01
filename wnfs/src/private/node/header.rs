@@ -5,6 +5,8 @@ use crate::{
 };
 use anyhow::{Result, anyhow, bail};
 use futures::TryStreamExt;
+use once_cell::sync::Lazy;
+use quick_cache::sync::Cache;
 use rand_core::CryptoRngCore;
 use skip_ratchet::Ratchet;
 use std::{collections::BTreeMap, fmt::Debug};
@@ -47,6 +49,11 @@ pub struct PrivateNodeHeader {
     /// Stores the name of this node for easier lookup.
     pub(crate) name: Name,
 }
+
+/// The segments of the revisions seen lately, by the hash of what they are
+/// derived from. Each takes a search for a prime number, and every change of a
+/// node looks again for the revisions that follow it.
+static REVISION_SEGMENTS: Lazy<Cache<[u8; 32], NameSegment>> = Lazy::new(|| Cache::new(10_000));
 
 //--------------------------------------------------------------------------------------------------
 // Implementations
@@ -119,7 +126,14 @@ impl PrivateNodeHeader {
     }
 
     pub(crate) fn derive_revision_segment(&self) -> NameSegment {
-        NameSegment::new_hashed(REVISION_SEGMENT_DSI, self.ratchet.key_derivation_data())
+        let data = self.ratchet.key_derivation_data();
+        let known_as = *blake3::hash(data.as_ref()).as_bytes();
+        if let Some(segment) = REVISION_SEGMENTS.get(&known_as) {
+            return segment;
+        }
+        let segment = NameSegment::new_hashed(REVISION_SEGMENT_DSI, data);
+        REVISION_SEGMENTS.insert(known_as, segment.clone());
+        segment
     }
 
     /// Gets the revision name for this node.
