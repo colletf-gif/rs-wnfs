@@ -47,7 +47,8 @@ const NAME_CACHE_CAPACITY: usize = 2_000_000 / APPROX_CACHE_ENTRY_SIZE;
 pub struct HamtForest {
     hamt: Hamt<NameAccumulator, Ciphertexts, blake3::Hasher>,
     accumulator: AccumulatorSetup,
-    name_cache: Arc<Cache<Name, (NameAccumulator, ElementsProof)>>,
+    name_cache: Arc<Cache<Name, NameAccumulator>>,
+    proven_name_cache: Arc<Cache<Name, (NameAccumulator, ElementsProof)>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -75,6 +76,7 @@ impl HamtForest {
             hamt: Hamt::new(),
             accumulator: setup,
             name_cache: Arc::new(Cache::new(NAME_CACHE_CAPACITY)),
+            proven_name_cache: Arc::new(Cache::new(NAME_CACHE_CAPACITY)),
         }
     }
 
@@ -299,6 +301,7 @@ impl HamtForest {
             accumulator: self.accumulator.clone(),
             // TODO(matheus23) Should we find some way to sensibly merge caches?
             name_cache: self.name_cache.clone(),
+            proven_name_cache: self.proven_name_cache.clone(),
         }
     }
 }
@@ -314,13 +317,30 @@ impl PrivateForest for HamtForest {
 
     fn get_proven_name(&self, name: &Name) -> (NameAccumulator, ElementsProof) {
         match self
-            .name_cache
+            .proven_name_cache
             .get_or_insert_with(name, || Ok(name.into_proven_accumulator(&self.accumulator)))
         {
             // Neat trick to avoid .unwrap():
             Ok(r) => r,
             Err(r) => r,
         }
+    }
+
+    /// Goes from the name's parent, so that names with the same parent, such
+    /// as the blocks of a file, only differ by their last segment.
+    fn get_accumulated_name(&self, name: &Name) -> NameAccumulator {
+        if let Some(accumulated) = self.name_cache.get(name) {
+            return accumulated;
+        }
+        let accumulated = match (name.parent(), name.get_segments().last()) {
+            (Some(parent), Some(last)) => {
+                Name::new(self.get_accumulated_name(&parent), Some(last.clone()))
+                    .into_accumulator(&self.accumulator)
+            }
+            _ => return name.into_accumulator(&self.accumulator),
+        };
+        self.name_cache.insert(name.clone(), accumulated.clone());
+        accumulated
     }
 
     async fn has_by_hash(&self, name_hash: &HashOutput, store: &impl BlockStore) -> Result<bool> {
@@ -419,6 +439,10 @@ impl PrivateForest for Arc<HamtForest> {
         (**self).get_proven_name(name)
     }
 
+    fn get_accumulated_name(&self, name: &Name) -> NameAccumulator {
+        (**self).get_accumulated_name(name)
+    }
+
     async fn has_by_hash(&self, name_hash: &HashOutput, store: &impl BlockStore) -> Result<bool> {
         (**self).has_by_hash(name_hash, store).await
     }
@@ -488,6 +512,7 @@ impl Storable for HamtForest {
             accumulator: AccumulatorSetup::from_serializable(None, serializable.accumulator)
                 .await?,
             name_cache: Arc::new(Cache::new(NAME_CACHE_CAPACITY)),
+            proven_name_cache: Arc::new(Cache::new(NAME_CACHE_CAPACITY)),
         })
     }
 }

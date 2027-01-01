@@ -161,6 +161,10 @@ impl PrivateForest for ProvingHamtForest {
         self.forest.get_proven_name(name)
     }
 
+    fn get_accumulated_name(&self, name: &Name) -> NameAccumulator {
+        self.forest.get_accumulated_name(name)
+    }
+
     async fn has_by_hash(&self, name_hash: &HashOutput, store: &impl BlockStore) -> Result<bool> {
         self.forest.has_by_hash(name_hash, store).await
     }

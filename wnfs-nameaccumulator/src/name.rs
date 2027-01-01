@@ -187,7 +187,9 @@ impl<B: Big> Name<B> {
 
     /// Return what name accumulator this name commits to.
     pub fn into_accumulator(&self, setup: &AccumulatorSetup<B>) -> NameAccumulator<B> {
-        self.into_proven_accumulator(setup).0
+        let mut name = self.relative_to.clone();
+        name.add_unproven(self.segments.iter(), setup);
+        name
     }
 }
 
@@ -209,7 +211,7 @@ impl<B: Big> NameAccumulator<B> {
         B: 'a,
     {
         let mut acc = Self::empty(setup);
-        acc.add(segments, setup); // ignore proof
+        acc.add_unproven(segments, setup);
         acc
     }
 
@@ -222,6 +224,23 @@ impl<B: Big> NameAccumulator<B> {
             state,
             serialized_cache: OnceCell::new(),
         }
+    }
+
+    /// Add a set of elements to the accumulator, as [`Self::add`] does, without
+    /// the proof: computing one takes longer than adding the elements.
+    pub fn add_unproven<'a>(
+        &mut self,
+        segments: impl IntoIterator<Item = &'a NameSegment<B>>,
+        setup: &AccumulatorSetup<B>,
+    ) where
+        B: 'a,
+    {
+        let mut segments = segments.into_iter().map(|s| &s.0).peekable();
+        if segments.peek().is_none() {
+            return;
+        }
+        self.serialized_cache = OnceCell::new();
+        self.state = B::modpow_product(&self.state, segments, &setup.modulus);
     }
 
     /// Add a set of elements to the accumulator and return a batch
@@ -700,6 +719,25 @@ mod tests {
         verification.verify(&batched_proof)?;
 
         Ok(())
+    }
+
+    #[test]
+    fn unproven_names_are_the_same() {
+        let rng = &mut thread_rng();
+        let setup = &AccumulatorSetup::<DefaultBig>::from_rsa_2048(rng);
+        let segments = [0; 3].map(|_| NameSegment::new(rng));
+        let mut name = Name::empty(setup);
+        assert_eq!(name.into_accumulator(setup), NameAccumulator::empty(setup));
+        for segment in segments {
+            let parent = name.into_accumulator(setup);
+            name.add_segments(Some(segment.clone()));
+            let (proven, _) = name.into_proven_accumulator(setup);
+            assert_eq!(name.into_accumulator(setup), proven);
+            assert_eq!(
+                Name::new(parent, Some(segment)).into_accumulator(setup),
+                proven
+            );
+        }
     }
 
     #[test]

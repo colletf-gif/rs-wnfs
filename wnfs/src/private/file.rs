@@ -9,6 +9,7 @@ use crate::{
 use anyhow::{Result, bail};
 use async_once_cell::OnceCell;
 use async_stream::try_stream;
+use chacha20poly1305::XNonce;
 use chrono::{DateTime, Utc};
 use futures::{AsyncRead, Stream, StreamExt, TryStreamExt, future};
 use ipld_core::{
@@ -1080,6 +1081,54 @@ impl FileContent {
     }
 }
 
+/// How many blocks of a file are read, then encrypted and named together.
+#[cfg(not(target_arch = "wasm32"))]
+const BLOCKS_AT_ONCE: usize = 16;
+#[cfg(target_arch = "wasm32")]
+const BLOCKS_AT_ONCE: usize = 1;
+
+/// `work` on each of `items`, on as many cores as there are. The results are
+/// in the order of `items`.
+#[cfg(not(target_arch = "wasm32"))]
+fn on_every_core<T: Send, R: Send>(
+    items: Vec<T>,
+    work: impl Fn(T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let threads = cores.min(items.len());
+    if threads <= 1 {
+        return items.into_iter().map(work).collect();
+    }
+    // Each thread takes the next item once it is free: some cores are slower.
+    let next = std::sync::Mutex::new(items.into_iter().enumerate());
+    let take = || next.lock().expect("no panic while taking an item").next();
+    let run = || {
+        let mut results = Vec::new();
+        while let Some((index, item)) = take() {
+            results.push((index, work(item)));
+        }
+        results
+    };
+    let mut results = std::thread::scope(|scope| {
+        let running: Vec<_> = (0..threads).map(|_| scope.spawn(run)).collect();
+        running
+            .into_iter()
+            .flat_map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e))
+            })
+            .collect::<Vec<_>>()
+    });
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn on_every_core<T, R>(items: Vec<T>, work: impl Fn(T) -> Result<R>) -> Result<Vec<R>> {
+    items.into_iter().map(work).collect()
+}
+
 impl PrivateForestContent {
     /// Take some plaintext to encrypt and store in given private forest.
     ///
@@ -1135,44 +1184,55 @@ impl PrivateForestContent {
     ) -> Result<Self> {
         let (key, base_name) = Self::prepare_key_and_base_name(file_name, rng);
 
-        let mut block_index = 0;
+        // The blocks' names start with it: known before they are computed.
+        let accumulated_base_name = forest.get_accumulated_name(&base_name);
+        let mut block_count = 0;
+        let mut done = false;
 
-        loop {
-            let mut current_block = vec![0u8; MAX_BLOCK_SIZE];
-            let nonce = SnapshotKey::generate_nonce(rng);
-            current_block[..NONCE_SIZE].copy_from_slice(nonce.as_ref());
+        while !done {
+            let mut blocks = Vec::new();
+            while !done && blocks.len() < BLOCKS_AT_ONCE {
+                let mut data = vec![0u8; MAX_BLOCK_SIZE];
+                let nonce = SnapshotKey::generate_nonce(rng);
+                data[..NONCE_SIZE].copy_from_slice(nonce.as_ref());
 
-            // read up to MAX_BLOCK_CONTENT_SIZE content
+                // read up to MAX_BLOCK_CONTENT_SIZE content
 
-            let content_end = NONCE_SIZE + MAX_BLOCK_CONTENT_SIZE;
-            let (bytes_written, done) =
-                utils::read_fully(&mut content, &mut current_block[NONCE_SIZE..content_end])
+                let content_end = NONCE_SIZE + MAX_BLOCK_CONTENT_SIZE;
+                let bytes_written;
+                (bytes_written, done) =
+                    utils::read_fully(&mut content, &mut data[NONCE_SIZE..content_end]).await?;
+
+                // truncate the vector to its actual length.
+                data.truncate(bytes_written + NONCE_SIZE);
+
+                blocks.push((block_count, data));
+                block_count += 1;
+            }
+
+            let names: &_ = forest;
+            let encrypted = on_every_core(blocks, |(index, mut data)| {
+                let (nonce, content) = data.split_at_mut(NONCE_SIZE);
+                let tag = key.encrypt_in_place(XNonce::from_slice(nonce), content)?;
+                data.extend_from_slice(tag.as_ref());
+                let name = Self::create_block_name(&key, index, &base_name);
+                // The forest keeps it for `put_encrypted`.
+                names.get_accumulated_name(&name);
+                Ok((name, data))
+            })?;
+
+            for (name, data) in encrypted {
+                let content_cid = store.put_block(data, CODEC_RAW).await?;
+                forest
+                    .put_encrypted(&name, Some(content_cid), store)
                     .await?;
-
-            // truncate the vector to its actual length.
-            current_block.truncate(bytes_written + NONCE_SIZE);
-
-            let tag = key.encrypt_in_place(&nonce, &mut current_block[NONCE_SIZE..])?;
-            current_block.extend_from_slice(tag.as_ref());
-
-            let content_cid = store.put_block(current_block, CODEC_RAW).await?;
-
-            let name = Self::create_block_name(&key, block_index, &base_name);
-            forest
-                .put_encrypted(&name, Some(content_cid), store)
-                .await?;
-
-            block_index += 1;
-
-            if done {
-                break;
             }
         }
 
         Ok(PrivateForestContent {
             key,
-            base_name: forest.get_accumulated_name(&base_name),
-            block_count: block_index,
+            base_name: accumulated_base_name,
+            block_count,
             block_content_size: MAX_BLOCK_CONTENT_SIZE as u64,
         })
     }
@@ -1410,11 +1470,32 @@ impl std::fmt::Debug for PrivateFileContent {
 mod tests {
     use super::*;
     use crate::private::forest::hamt::HamtForest;
-    use async_std::fs::File;
+    use async_std::{fs::File, io::Cursor};
     use rand::Rng;
     use rand_chacha::ChaCha12Rng;
     use rand_core::SeedableRng;
     use wnfs_common::MemoryBlockStore;
+
+    /// More blocks than are encrypted at once, the last one not full.
+    #[async_std::test]
+    async fn streamed_blocks_keep_their_order() {
+        let store = &MemoryBlockStore::new();
+        let rng = &mut ChaCha12Rng::seed_from_u64(0);
+        let forest = &mut Arc::new(HamtForest::new_rsa_2048(rng));
+        let size = 2 * BLOCKS_AT_ONCE * MAX_BLOCK_CONTENT_SIZE + 1000;
+        let content: Vec<u8> = (0..size).map(|i| (i / 1000) as u8).collect();
+
+        let mut file = PrivateFile::new(&forest.empty_name(), Utc::now(), rng);
+        file.set_content(Cursor::new(content.clone()), Utc::now(), forest, store, rng)
+            .await
+            .unwrap();
+
+        let FileContent::External(blocks) = &file.content.content else {
+            panic!("the content is stored in blocks");
+        };
+        assert_eq!(blocks.block_count, 2 * BLOCKS_AT_ONCE as u64 + 1);
+        assert!(file.get_content(forest, store).await.unwrap() == content);
+    }
 
     #[async_std::test]
     async fn can_create_empty_file() {
